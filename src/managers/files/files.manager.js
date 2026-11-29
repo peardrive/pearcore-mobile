@@ -1,5 +1,5 @@
 import { createChild } from '../../logger.js';
-import { listDownloadRecords } from "../../utils/files.utils.js";
+import { listDownloadRecords, deleteFileRecord } from "../../utils/files.utils.js";
 import { parseFilePath } from '../../utils/parsers.utils.js';
 import { hex, randomNonce } from '../../utils/crypto.utils.js';
 import { FileEventBroadcaster } from './components/events.js';
@@ -399,9 +399,20 @@ export class SpaceFileManager {
             spaceDownloadTask.setKey(downloadKey);
             // assign the instance to key in order to map incomming streams to dedicated task instance
             this.downloadTasks.set(downloadKey, spaceDownloadTask);
-            // load the download record and start the task.
-            await spaceDownloadTask.setRecord(task);
-            await spaceDownloadTask.start();
+            // load the download record and start the task. One download that cannot resume (its half-written file
+            // is gone: the app was reinstalled mid-download, the OS cleared it) is dropped, so the file is simply
+            // not here and is asked for again when it is wanted. It must never stop the account from opening: on
+            // 2026-11-29 one such record made rKeyChat on the iPhone fail at every start.
+            try {
+                await spaceDownloadTask.setRecord(task);
+                await spaceDownloadTask.start();
+            } catch (err) {
+                this.downloadTasks.delete(downloadKey);
+                logger.warn({ err: err?.message, registryId: task.registryId }, 'dropped a download that cannot resume');
+                try { await deleteFileRecord(this.db, task.registryId); } catch (e) {
+                    logger.warn({ err: e?.message, registryId: task.registryId }, 'could not remove the dropped download');
+                }
+            }
         }
     }
 
