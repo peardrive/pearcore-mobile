@@ -102,6 +102,12 @@ export class LocalFileRegistry {
         for (const r of sqlite.prepare('SELECT k, topic, path, public_key, timestamp, root_hash, signature FROM pd_signed_add').all()) {
             map.set(r.k, { topic: r.topic, path: r.path, publicKey: r.public_key, timestamp: Number(r.timestamp), rootHash: r.root_hash, signature: r.signature });
         }
+        const newest = new Map();
+        for (const r of map.values()) {
+            const place = `${r.topic}|${r.path}|${r.publicKey}`;
+            if ((newest.get(place) ?? -1) < r.timestamp) newest.set(place, r.timestamp);
+        }
+        this._signedNewest = newest;
         this._signedSql = sqlite;
         this._signed = map;
         return map;
@@ -113,12 +119,20 @@ export class LocalFileRegistry {
         let store = null;
         try { store = this._signedStore(); } catch (error) { logger.warn('signed-record store unavailable', { error: String(error?.message || error) }); }
         const kept = store?.get(key);
-        if (kept) return { ...kept };
-        const record = await this.createSignedEvent(event);
+        const place = `${event.topic}|${event.path}|${event.publicKey}`;
+        const newest = this._signedNewest?.get(place) ?? -1;
+        // PearDrive patch (Dec 2 2026): a kept record is reused only while it is the newest kept for its place. A
+        // file that went to a second content and back would otherwise be announced with its old time, which every
+        // other device refuses as older (and, before the Dec 2 list fix, relayed for ever). Signed afresh, and newer
+        // than anything kept for the place.
+        if (kept && kept.timestamp >= newest) return { ...kept };
+        const fresh = kept ? { ...event, timestamp: Math.max(Number(event.timestamp) || 0, newest + 1) } : event;
+        const record = await this.createSignedEvent(fresh);
         if (store) {
             const keep = { topic: record.topic, path: record.path, publicKey: record.publicKey, timestamp: record.timestamp, rootHash: record.rootHash, signature: record.signature };
             store.set(key, keep);
             try { this._signedSql.prepare('INSERT OR REPLACE INTO pd_signed_add (k, topic, path, public_key, timestamp, root_hash, signature) VALUES (?, ?, ?, ?, ?, ?, ?)').run(key, keep.topic, keep.path, keep.publicKey, keep.timestamp, keep.rootHash, keep.signature); } catch { /* kept in memory for this run */ }
+            if ((this._signedNewest.get(place) ?? -1) < keep.timestamp) this._signedNewest.set(place, keep.timestamp);
         }
         return record;
     }
@@ -130,6 +144,7 @@ export class LocalFileRegistry {
         for (const key of [...this._signed.keys()]) {
             if (!key.startsWith(prefix)) continue;
             this._signed.delete(key);
+            this._signedNewest?.delete(key.slice(0, key.lastIndexOf('|')));
             try { this._signedSql.prepare('DELETE FROM pd_signed_add WHERE k = ?').run(key); } catch { /* gone from memory at least */ }
         }
     }

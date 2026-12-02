@@ -270,6 +270,21 @@ export class SpaceFileListManager {
         }
     }
 
+    // PearDrive patch (Dec 2 2026): one log line, at most every 5 s, naming what diff() refused as older than a
+    // record kept for the same place (prefixes only, never a path). The storm of Dec 1 2026 was 904,000 relays of one
+    // such record with nothing in any log to name it.
+    _noteRefusedOlder(topic, publicKey, rootHash, remoteTimestamp, keptTimestamp) {
+        const s = (this._refusedOlder ||= { n: 0, at: 0 });
+        s.n++;
+        const t = Date.now();
+        if (t - s.at < 5000) return;
+        s.at = t;
+        logger.info('file record refused as older than one kept for its place', {
+            topic: String(topic).slice(0, 8), provider: String(publicKey).slice(0, 8), rootHash: String(rootHash).slice(0, 8),
+            remoteTimestamp, keptTimestamp, refusedSoFar: s.n,
+        });
+    }
+
     diff(context) {
         const { topic, fileList, mode = 'add' } = context;
         const { publicKey: localPublicKey } = this.sessionManager.getCredentials();
@@ -294,8 +309,21 @@ export class SpaceFileListManager {
                     const localTimestamp = localPeerInfo?.timestamp ?? null;
 
                     if (mode === 'add') {
+                        // A record is news only if add() would store it. add() refuses a record when the same
+                        // provider already has one for this path under ANOTHER hash that is as new or newer;
+                        // without the same test here, that record is relayed on every arrival and never settles.
+                        let supersededElsewhere = false;
+                        for (const [otherHash, otherVariant] of Object.entries(localPath || {})) {
+                            if (otherHash === rootHash) continue;
+                            const other = otherVariant.peers?.[publicKey];
+                            if (other && other.timestamp >= remoteInfo.timestamp) {
+                                supersededElsewhere = true;
+                        this._noteRefusedOlder(topic, publicKey, rootHash, remoteInfo.timestamp, other.timestamp);
+                                break;
+                            }
+                        }
                         // include only if peer is missing or remote timestamp is newer
-                        if (!localPeerInfo || remoteInfo.timestamp > localTimestamp) {
+                        if (!supersededElsewhere && (!localPeerInfo || remoteInfo.timestamp > localTimestamp)) {
                             relevantPeers[publicKey] = { ...remoteInfo };
                         }
                     }

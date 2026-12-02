@@ -87,14 +87,21 @@ export class SpaceFileEventHandler extends BaseProtocolHandler {
 
         for (const event of message.payload) {
             const { action, files } = event;
-            const records = await this.filterVerifiedRecords(space, message.topic, files);
-            const fileList = this.spaceFileListManager.convertStackToList(records);
-
-            const diff = this.spaceFileListManager.diff({
+            // PearDrive patch (Dec 2 2026): compare first, verify after. diff() only reads, so it is asked about
+            // every record as it arrived, and only the records it keeps have their signatures checked. A list we
+            // already hold costs no signature check; a record still relayed by a device without the Dec 2 list fix
+            // costs one compare. A forged record that diff() keeps is dropped by the signature check as before.
+            const candidate = this.spaceFileListManager.diff({
                 topic: message.topic,
-                fileList: fileList,
+                fileList: this.spaceFileListManager.convertStackToList(files),
                 mode: action
             });
+
+            if (Object.keys(candidate).length === 0) continue;
+
+            const records = await this.filterVerifiedRecords(space, message.topic,
+                this.spaceFileListManager.convertListToStack(candidate));
+            const diff = this.spaceFileListManager.convertStackToList(records);
 
             if (Object.keys(diff).length === 0) continue;
 
