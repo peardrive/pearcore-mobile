@@ -1,5 +1,6 @@
 import { now } from "../utils/general.utils.js";
 import { getNonces } from "../utils/message.utils.js";
+import { MAX_CONTROL_IN_QUARANTINE } from "../constants/messages.constants.js";
 
 export class ThrottleManager {
     constructor(emitter, managers) {
@@ -14,6 +15,8 @@ export class ThrottleManager {
         // quarantine for good. A window per peer, restarted by arrival time — no timer.
         this.windowStart = new Map(); // publicKey -> ms the current one-second window began
         this.dropped = new Map();     // publicKey -> messages dropped while quarantined
+        this.control = new Map();     // publicKey -> { began, count }: control messages let through a quarantine
+        this.controlPerSecond = MAX_CONTROL_IN_QUARANTINE;
         this.exempt = null;           // (publicKey) => true for peers the app admitted
     }
 
@@ -63,6 +66,28 @@ export class ThrottleManager {
      */
     updateByMessage(message) {
         this.messageNonceRecord.add(message.nonce);
+    }
+
+    /**
+     * Takes a message's mark back: it was refused, so it has not been seen (MessageManager).
+     * @param {Object} message - The protocol message.
+     */
+    forgetMessage(message) {
+        this.messageNonceRecord.delete(message.nonce);
+    }
+
+    /**
+     * May one more control message (a topic list, a space's record) from this peer pass its
+     * quarantine? A small number a second for each peer, so the door is not a way around the throttle.
+     * @param {String} publicKey - 64 character hex string as publicKey
+     */
+    allowControl(publicKey) {
+        const t = now();
+        let c = this.control.get(publicKey);
+        if (!c || t - c.began >= 1000) { c = { began: t, count: 0 }; this.control.set(publicKey, c); }
+        if (c.count >= this.controlPerSecond) return false;
+        c.count += 1;
+        return true;
     }
 
     /**

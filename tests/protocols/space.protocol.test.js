@@ -194,6 +194,36 @@ describe('Space Protocols', () => {
             expect((await queryShareLink(secondaryDB, {})).length).toBe(1);
         });
 
+        it('should take a space record it refused before its link was saved (the record is the same message every time)', async () => {
+            const { spaceId } = await createSpaceForPublicKey(primaryDB, spaceParams, primary.secretKey);
+            const space = await getSpace(primaryDB, spaceId);
+            const record = async () => JSON.stringify(await createSpaceSyncMessage({
+                topic: spaceTopicHash,
+                space: stripIds(space),
+                publicKey: primary.publicKey,
+                secretKey: primary.secretKey
+            }));
+
+            // the owner sends the record as often as it likes: it is one message, by its nonce
+            expect(JSON.parse(await record()).nonce).toEqual(JSON.parse(await record()).nonce);
+
+            let actionContext = null;
+            secondary.manager.emitter.on(EVENTS.SpaceSync, ({ action }) => { actionContext = action; });
+
+            // it arrives before the secondary has saved the link: refused
+            await secondary.manager.message.handleIncomingMessage(primary.socket, await record(), primary.info);
+            expect(actionContext).toBe(null);
+            const refusal = JSON.parse(unframeJson(primary.socket.write.mock.calls.at(-1)[0]));
+            expect(refusal.payload.reason).toEqual(MESSAGES.SPACE_NOT_FOUND_MESSAGE);
+
+            // the link is saved, the owner sends the record again: now it is taken
+            await saveShareLink(secondaryDB, spaceParams);
+            await secondary.manager.message.handleIncomingMessage(primary.socket, await record(), primary.info);
+            expect(actionContext).toBe(SpaceSyncHandler.STATES.FIRST_ENCOUNTER);
+            expect((await querySpace(secondaryDB, spaceParams)).length).toBe(1);
+            expect((await queryShareLink(secondaryDB, {})).length).toBe(0);
+        });
+
         it('should handle FIRST_ENCOUNTER space sync scenario', async () => {
             const { spaceId } = await createSpaceForPublicKey(primaryDB, spaceParams, primary.secretKey);
             const space = await getSpace(primaryDB, spaceId);

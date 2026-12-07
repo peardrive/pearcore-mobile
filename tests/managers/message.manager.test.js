@@ -257,6 +257,86 @@ describe('MessageManager', () => {
             expect(response.payload.reason).toEqual(MESSAGES.MESSAGE_IS_DUPLICATED);
         })
 
+        it('should take a message again after a handler refused it, and only then', async () => {
+            const [manager, socket, info] = await createFakeP2PConnection();
+            const { publicKey, secretKey } = manager.session.getCredentials();
+
+            // refuses until it is told to accept: a record that arrives before the thing it belongs to
+            let ready = false, taken = 0;
+            const handler = {
+                handle: async (socket, message) => {
+                    if (!ready) { await manager.message.reject(socket, message, MESSAGES.SPACE_NOT_FOUND_MESSAGE); return; }
+                    taken += 1;
+                }
+            };
+            manager.message.setProtocolMap([{ type: EVENTS.SpaceHashList, handler }]);
+
+            const raw = JSON.stringify(await createSpaceHashListMessage({ hashList: [], publicKey, secretKey }));
+
+            await manager.message.handleIncomingMessage(socket, raw, info);
+            expect(taken).toBe(0);
+            expect(JSON.parse(unframeJson(socket.write.mock.calls[0][0])).payload.reason).toEqual(MESSAGES.SPACE_NOT_FOUND_MESSAGE);
+
+            // the same message, once the reason for the refusal is gone: it is taken, not dropped as seen
+            ready = true;
+            await manager.message.handleIncomingMessage(socket, raw, info);
+            expect(taken).toBe(1);
+
+            // and from then on it has been seen
+            await manager.message.handleIncomingMessage(socket, raw, info);
+            expect(taken).toBe(1);
+        })
+
+        it('should take a message again after its handler threw', async () => {
+            const [manager, socket, info] = await createFakeP2PConnection();
+            const { publicKey, secretKey } = manager.session.getCredentials();
+
+            let fail = true, taken = 0;
+            const handler = { handle: async () => { if (fail) throw new Error('not now'); taken += 1; } };
+            manager.message.setProtocolMap([{ type: EVENTS.SpaceHashList, handler }]);
+            const raw = JSON.stringify(await createSpaceHashListMessage({ hashList: [], publicKey, secretKey }));
+
+            const quiet = vi.spyOn(console, 'error').mockImplementation(() => { });
+            await manager.message.handleIncomingMessage(socket, raw, info);
+            quiet.mockRestore();
+            fail = false;
+            await manager.message.handleIncomingMessage(socket, raw, info);
+            expect(taken).toBe(1);
+        })
+
+        it('should let topic lists and space records through a quarantine, a few a second, and drop the rest', async () => {
+            const [manager, socket, info] = await createFakeP2PConnection();
+            const { publicKey, secretKey } = manager.session.getCredentials();
+            const sender = hex(info.publicKey);
+
+            let lists = 0, others = 0;
+            manager.message.setProtocolMap([
+                { type: EVENTS.SpaceHashList, handler: { handle: async () => { lists += 1; } } },
+                { type: EVENTS.SpaceMessage, handler: { handle: async () => { others += 1; } } }
+            ]);
+
+            manager.throttle.addToQuarantine(sender);
+            expect(manager.throttle.shouldBeThrottledByFrequency(sender)).toBe(true);
+
+            // anything else from a quarantined peer is dropped, as before
+            const other = await createSpaceHashListMessage({ hashList: [], publicKey, secretKey });
+            other.type = EVENTS.SpaceMessage;
+            await manager.message.handleIncomingMessage(socket, JSON.stringify(other), info);
+            expect(others).toBe(0);
+            expect(manager.throttle.dropped.get(sender)).toBe(1);
+
+            // a topic list is said once: it passes
+            const limit = manager.throttle.controlPerSecond;
+            for (let i = 0; i < limit + 5; i++) {
+                const list = await createSpaceHashListMessage({ hashList: [], publicKey, secretKey });
+                await manager.message.handleIncomingMessage(socket, JSON.stringify(list), info);
+            }
+
+            // ... but the door is narrow: no more than the limit in a second
+            expect(lists).toBe(limit);
+            expect(manager.throttle.dropped.get(sender)).toBe(1 + 5);
+        })
+
         it('should throttle and quarantine node for certain time period when node sends too many messages', async () => {
             const [manager, socket, info] = await createFakeP2PConnection();
             const { publicKey, secretKey } = manager.session.getCredentials();
@@ -266,6 +346,9 @@ describe('MessageManager', () => {
 
             // set quarantine time to 50ms for test
             manager.session.session.set('messaging.maxQuarantineTime', 50);
+
+            // this test floods with topic lists, which a quarantine lets through (next test): close that door
+            manager.throttle.controlPerSecond = 0;
 
             const messageConfig = manager.session.getMessageConfig();
             const { frequencyThrottle, maxQuarantineTime } = messageConfig;
