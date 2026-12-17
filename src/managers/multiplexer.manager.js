@@ -1,6 +1,7 @@
 import { createChild } from '../logger.js';
 import { hex } from '../utils/crypto.utils.js';
 import { DEFAULT_CHUNK_SIZE } from '../constants/global.constants.js';
+import { MAX_WRITE_STALL_TIME } from '../constants/messages.constants.js';
 
 const logger = createChild('MuxManager');
 
@@ -86,6 +87,20 @@ export class MuxManager {
          * @type {WeakMap<Object, Object>}
          */
         this.connections = new WeakMap();
+
+        /**
+         * How long a write waits for a connection whose queue does not get shorter before the
+         * connection is closed (see _waitForDrain). 0 waits with no limit.
+         * @type {number}
+         */
+        this.stallMs = MAX_WRITE_STALL_TIME;
+
+        /**
+         * Told when a connection is closed for that reason, just before it is: (socket, { waitedMs, queuedBytes }).
+         * For the app's own log; what it throws is ignored.
+         * @type {Function|null}
+         */
+        this.onStall = null;
     }
 
     /**
@@ -274,8 +289,32 @@ export class MuxManager {
      */
     _waitForDrain(socket) {
         return new Promise(resolve => {
+            // A connection that neither takes data nor closes held every write queued for it, with no
+            // limit, and whoever waited for those writes: a space could not be changed for nine minutes
+            // behind one such connection (field, 2026-12-07). So the wait is watched: while the queue
+            // gets shorter the connection is slow, not dead, and is left alone however long it takes;
+            // a queue that has not lost a byte in `stallMs` closes its connection. What was queued for
+            // it fails at once and a peer that is alive connects again.
+            const queued = () => socket.writableLength ?? socket._writableState?.buffered ?? 0;
+            const stallMs = this.stallMs;
+            let last = queued(), moved = Date.now();
+            const watch = stallMs > 0 ? setInterval(() => {
+                const q = queued();
+                if (q < last) moved = Date.now();
+                last = q;
+                if (Date.now() - moved < stallMs) return;
+                const stall = { waitedMs: Date.now() - moved, queuedBytes: q };
+                logger.warn('Connection closed: it took nothing while a write waited for it', stall);
+                try { this.onStall?.(socket, stall); } catch { /* the app's own business */ }
+                cleanup();
+                try { socket.destroy(new Error(`connection took nothing for ${Math.round(stallMs / 1000)} s`)); } catch { /* gone already */ }
+                resolve();
+            }, Math.max(50, Math.min(1000, Math.floor(stallMs / 4)))) : null;
+            watch?.unref?.();
+
             const handler = () => { cleanup(); resolve(); };
             const cleanup = () => {
+                if (watch) clearInterval(watch);
                 socket.off('drain', handler);
                 socket.off('close', handler);
                 socket.off('error', handler);

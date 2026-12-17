@@ -16,6 +16,14 @@ import { pushMessageToHistory } from '../utils/message.utils.js';
 
 const logger = createChild('MessageManager');
 
+// the type is the first field of every message this library writes (createBaseMessage): read without parsing
+const CONTROL_TYPES = new Set([EVENTS.SpaceHashList, EVENTS.SpaceSync]);
+const TYPE_AT_START = /^\s*\{\s*"type"\s*:\s*"([A-Za-z]{1,40})"/;
+function isControlFrame(raw) {
+    const m = TYPE_AT_START.exec(raw.length > 96 ? raw.slice(0, 96) : raw);
+    return !!m && CONTROL_TYPES.has(m[1]);
+}
+
 export class MessageManager {
     constructor(emitter, managers) {
         this.sessionManager = managers.sessionManager;
@@ -25,6 +33,9 @@ export class MessageManager {
 
         this.protocolHandlers = new Map();
         this.emitter = emitter;
+
+        // messages a handler refused while they were being handled (see handleIncomingMessage)
+        this.refused = new WeakSet();
     }
 
     get db() {
@@ -83,6 +94,8 @@ export class MessageManager {
      * @returns {Promise<void>} Resolves when rejection message has been sent to the socket
      */
     async reject(socket, message, reason) {
+        if (message && typeof message === 'object') this.refused.add(message);
+
         const rejection = await createRejectionForMessage({
             message: message,
             reason: reason,
@@ -133,7 +146,14 @@ export class MessageManager {
 
         this.throttleManager.updateByFrequency(publicKey);
 
-        if (this.throttleManager.shouldBeThrottledByFrequency(publicKey)) {
+        // A quarantine stops a flood; it must not lose what is said once. The two messages that carry
+        // which spaces a peer follows and what a space's record is are never said again by themselves:
+        // the owner of a space sends its record when it changes and when it hears a peer's topic list,
+        // and a peer says its topic list when it changes. Dropped in a quarantine second, a device that
+        // was let in stayed "waiting" until it was restarted (field, 2026-12-07). They are few by
+        // nature, so they pass, a handful a second for each peer; everything else is dropped as before.
+        if (this.throttleManager.shouldBeThrottledByFrequency(publicKey) &&
+            !(isControlFrame(raw) && this.throttleManager.allowControl(publicKey))) {
             // PearDrive patch (Oct 23 2026): no request lost in silence: a drop is never invisible
             const dropped = this.throttleManager.noteDropped(publicKey);
             if (dropped === 1 || dropped % 100 === 0) logger.warn('Message dropped: sender is throttled', { senderPublicKey: publicKey, dropped });
@@ -225,12 +245,23 @@ export class MessageManager {
 
                 console.error(error);
                 await this.reject(socket, message, MESSAGES.INTERNAL_ERROR_MESSAGE);
-                return;
             }
         }
         else {
             await this.reject(socket, message, MESSAGES.NO_HANDLER_MESSAGE);
-            return;
+        }
+
+        // A message refused is not a message seen. The nonce was recorded above, before the handler
+        // decided anything, and a refusal changes nothing here: so the same message must be able to
+        // arrive again and be taken once the reason for the refusal is gone. A space's record carries a
+        // nonce made from its content, so the record is the same message every time it is sent: a
+        // device that refused it once ("space is not found": its link was not saved yet; "peer is not
+        // subscribed": the topic list had not arrived) then dropped every later copy as a duplicate
+        // and could not join until it was restarted (field, 2026-12-07). Only the mark this call made
+        // is taken back: a message refused before this point never reaches here.
+        if (this.refused.has(message)) {
+            this.refused.delete(message);
+            this.throttleManager.forgetMessage(message);
         }
     }
 }

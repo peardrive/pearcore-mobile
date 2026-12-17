@@ -214,14 +214,18 @@ export class SpaceService {
             secretKey: secretKey
         });
 
-        await this.managers.connection.update();
-
+        // the record goes to the space's own members first: it is what they wait for. The topic list
+        // to every connection came first and was waited for, so one connection that took nothing, to
+        // a device that has nothing to do with this space, kept the members from hearing of the change
+        // (field, 2026-12-07)
         const peers = this.managers.sockets.getPeerKeys(key => publicKeyIsAllowedToRead(key, updatedSpace));
         const sockets = this.managers.sockets.getConnectedSockets({
             peers: peers, topics: [topicHash]
         });
 
         await this.managers.message.broadcastMessageToSockets(message, sockets);
+
+        await this.managers.connection.update();
 
         const instance = new SpaceInstance(updatedSpace, "space");
         return instance;

@@ -2,6 +2,8 @@
 export const MAX_MESSAGE_SIZE = 10 * 1024 * 1024; // 10MB
 export const MAX_FREQUENCY_THROTTLE = 100; // throttle after 100th message in one second
 export const MAX_QUARANTINE_TIME = 1000; // 1 second
+export const MAX_CONTROL_IN_QUARANTINE = 20; // topic lists and space records a quarantined peer may still send, a second
+export const MAX_WRITE_STALL_TIME = 30 * 1000; // a connection whose queue has not moved for 30 seconds is closed
 // allow to send back rejection messages if the connected node reached the throttling point
 export const ALLOW_THROTTLE_REJECTIONS = false; 
 
