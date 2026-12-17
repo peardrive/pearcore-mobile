@@ -8,7 +8,7 @@ import { exampleFileList, exampleFileStack } from "../samples.js";
 import { cleanup, createP2PNetwork, generateRandomFile, makeTempDir } from "../general.utils.js";
 import { now } from "../../src/utils/general.utils.js";
 import { createSpaceFileRecordSignature } from "../../src/utils/protocol.utils.js";
-import { generateFileTreeRecord, queryFileRegistryRecords, createDownloadRecord, getTemporarySourcePathForSpaceFile, getFileRegistryRecord, getFileMetaHashFromSource } from "../../src/utils/files.utils.js";
+import { generateFileTreeRecord, queryFileRegistryRecords, createDownloadRecord, listDownloadRecords, getTemporarySourcePathForSpaceFile, getFileRegistryRecord, getFileMetaHashFromSource } from "../../src/utils/files.utils.js";
 import { closeFile, readFile, createEmptyFile, createFileStream, deleteFile, getFileSize } from "../../src/utils/system.utils.js";
 import { generateMerkleTree } from "../../src/utils/merkleTree.utils.js";
 import { hex, randomNonce } from "../../src/utils/crypto.utils.js";
@@ -600,6 +600,28 @@ describe('LocalFileRegistry', () => {
             expect(list[0].id).toBe(registryId);
             expect(addSpy).not.toHaveBeenCalled();
             expect(broadcastSpy).not.toHaveBeenCalled();
+        });
+
+        // 2026-11-29: rKeyChat on the iPhone failed at every start. A download was cut off by a reinstall and its
+        // half-written file was gone, so resuming it threw, and that one file stopped the whole account from opening.
+        it('a download whose half-written file is gone is dropped, and opening the account carries on', async () => {
+            const { registryId } = await createDownloadRecord(db, {
+                tempFilePath: path.join(temporaryDirectory, 'gone', 'icon.png'),
+                finalDestination: path.join(temporaryDirectory, 'final.icon.png'),
+                spaceId: 1,
+                spacePath: '/',
+                spaceFilename: 'icon.png',
+                rootHash: 'c'.repeat(64),
+                leafCount: 1,
+                height: 0
+            });
+            expect((await listDownloadRecords(db)).length).toBe(1);
+            await deleteFile(path.join(temporaryDirectory, 'gone', 'icon.png')); // the reinstall took it
+
+            await expect(core.managers.spaceFiles.init()).resolves.not.toThrow();
+
+            expect(await listDownloadRecords(db)).toEqual([]);
+            expect(await getFileRegistryRecord(db, registryId)).toBeFalsy();
         });
 
         it('should skip registry if download record exists', async () => {
